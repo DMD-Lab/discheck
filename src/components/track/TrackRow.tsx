@@ -145,7 +145,7 @@ export default function TrackRow({ position, title, duration, trackId, hasPrevie
             }`}
           >
             <Calendar size={12} />
-            {listenedAt && <span className={textStyles.caption}>{formatDateShort(listenedAt)}</span>}
+            {listenedAt && <span className={`${textStyles.caption} hidden sm:inline`}>{formatDateShort(listenedAt)}</span>}
           </button>
         ) : null}
         {showDatePopover && onSetDate && (

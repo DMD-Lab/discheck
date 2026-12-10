@@ -1,6 +1,6 @@
 'use client'
 
-import { useState, useEffect, useCallback } from 'react'
+import { useState, useEffect, useCallback, useRef } from 'react'
 import { useParams } from 'next/navigation'
 import Image from 'next/image'
 import { Music2, CheckCircle2, Headphones, Percent, Search, X } from 'lucide-react'
@@ -32,6 +32,13 @@ export default function ArtistPage() {
   const [searchQuery, setSearchQuery] = useState('')
   const [searchOpen, setSearchOpen] = useState(false)
   const [listenedDateMap, setListenedDateMap] = useState<Map<number, { userDate: string | null; checkDate: string }>>(new Map())
+  const [canonicalGroupMap, setCanonicalGroupMap] = useState<Map<number, number[]>>(new Map())
+  const [trackAlbumIdMap, setTrackAlbumIdMap] = useState<Map<number, number>>(new Map())
+  const loadedListenStateRef = useRef<Set<number>>(new Set())
+
+  function expandGroups(ids: number[]): number[] {
+    return [...new Set(ids.flatMap(id => canonicalGroupMap.get(id) ?? [id]))]
+  }
 
   useEffect(() => {
     Promise.all([
@@ -61,7 +68,7 @@ export default function ArtistPage() {
       // avoid postgrest's 1000-row cap
       const { data: tracks } = await supabase
         .from('cached_tracks')
-        .select('track_deezer_id, album_deezer_id')
+        .select('track_deezer_id, album_deezer_id, canonical_track_id')
         .in('album_deezer_id', albumIds)
       const trackIds = tracks && tracks.length > 0 ? tracks.map(t => t.track_deezer_id) : [-1]
 
@@ -86,12 +93,26 @@ export default function ArtistPage() {
       }
       if (tracks) {
         const map = new Map<number, number[]>()
+        const idMap = new Map<number, number>()
+        const byCanonical = new Map<number, number[]>()
         tracks.forEach(r => {
           const list = map.get(r.album_deezer_id) ?? []
           list.push(r.track_deezer_id)
           map.set(r.album_deezer_id, list)
+          idMap.set(r.track_deezer_id, r.album_deezer_id)
+
+          const key = r.canonical_track_id ?? r.track_deezer_id
+          byCanonical.set(key, [...(byCanonical.get(key) ?? []), r.track_deezer_id])
         })
         setAlbumTracksMap(map)
+        setTrackAlbumIdMap(idMap)
+        loadedListenStateRef.current = new Set(map.keys())
+
+        const groupMap = new Map<number, number[]>()
+        byCanonical.forEach(members => {
+          if (members.length > 1) members.forEach(mid => groupMap.set(mid, members))
+        })
+        setCanonicalGroupMap(groupMap)
       }
     })
   }, [albums])
@@ -101,16 +122,24 @@ export default function ArtistPage() {
     const { data: { user } } = await supabase.auth.getUser()
     if (!user) return
 
+    const group = canonicalGroupMap.get(trackId) ?? [trackId]
     const isListened = listenedIds.has(trackId)
     if (isListened) {
-      await supabase.from('listened_tracks').delete().eq('user_id', user.id).eq('track_deezer_id', trackId)
-      setListenedIds(prev => { const next = new Set(prev); next.delete(trackId); return next })
-      setListenedDateMap(prev => { const next = new Map(prev); next.delete(trackId); return next })
+      await supabase.from('listened_tracks').delete().eq('user_id', user.id).in('track_deezer_id', group)
+      setListenedIds(prev => { const next = new Set(prev); group.forEach(id => next.delete(id)); return next })
+      setListenedDateMap(prev => { const next = new Map(prev); group.forEach(id => next.delete(id)); return next })
     } else {
       const now = new Date().toISOString()
-      await supabase.from('listened_tracks').insert({ user_id: user.id, track_deezer_id: trackId, album_deezer_id: trackAlbumMap.get(trackId) ?? selectedAlbum?.id ?? null })
-      setListenedIds(prev => new Set(prev).add(trackId))
-      setListenedDateMap(prev => new Map(prev).set(trackId, { userDate: null, checkDate: now }))
+      await supabase.from('listened_tracks').upsert(
+        group.map(id => ({
+          user_id: user.id,
+          track_deezer_id: id,
+          album_deezer_id: trackAlbumIdMap.get(id) ?? (id === trackId ? selectedAlbum?.id : undefined) ?? null,
+        })),
+        { onConflict: 'user_id,track_deezer_id' }
+      )
+      setListenedIds(prev => { const next = new Set(prev); group.forEach(id => next.add(id)); return next })
+      setListenedDateMap(prev => { const next = new Map(prev); group.forEach(id => next.set(id, { userDate: null, checkDate: now })); return next })
     }
   }
 
@@ -119,11 +148,12 @@ export default function ArtistPage() {
     const { data: { user } } = await supabase.auth.getUser()
     if (!user) return
 
+    const group = canonicalGroupMap.get(trackId) ?? [trackId]
     await supabase.from('track_ratings').upsert(
-      { user_id: user.id, track_deezer_id: trackId, rating },
+      group.map(id => ({ user_id: user.id, track_deezer_id: id, rating })),
       { onConflict: 'user_id,track_deezer_id' }
     )
-    setRatingMap(prev => new Map(prev).set(trackId, rating))
+    setRatingMap(prev => { const next = new Map(prev); group.forEach(id => next.set(id, rating)); return next })
   }
 
   async function handleRateAlbum(albumId: number, rating: number) {
@@ -143,8 +173,9 @@ export default function ArtistPage() {
     const { data: { user } } = await supabase.auth.getUser()
     if (!user) return
 
-    await supabase.from('track_ratings').delete().eq('user_id', user.id).eq('track_deezer_id', trackId)
-    setRatingMap(prev => { const next = new Map(prev); next.delete(trackId); return next })
+    const group = canonicalGroupMap.get(trackId) ?? [trackId]
+    await supabase.from('track_ratings').delete().eq('user_id', user.id).in('track_deezer_id', group)
+    setRatingMap(prev => { const next = new Map(prev); group.forEach(id => next.delete(id)); return next })
   }
 
   async function handleRemoveAlbumRating(albumId: number) {
@@ -161,17 +192,76 @@ export default function ArtistPage() {
 
   const handleTracksLoaded = useCallback((albumId: number, trackIds: number[]) => {
     setAlbumTracksMap(prev => new Map(prev).set(albumId, trackIds))
+    setTrackAlbumIdMap(prev => { const next = new Map(prev); trackIds.forEach(id => next.set(id, albumId)); return next })
+
+    if (loadedListenStateRef.current.has(albumId) || trackIds.length === 0) return
+    loadedListenStateRef.current.add(albumId)
+
+    const supabase = createClient()
+    supabase.auth.getUser().then(async ({ data: { user } }) => {
+      if (!user) return
+
+      const { data: linked } = await supabase
+        .from('cached_tracks')
+        .select('track_deezer_id, canonical_track_id')
+        .in('track_deezer_id', trackIds)
+
+      const canonicalIds = [...new Set((linked ?? []).map(r => r.canonical_track_id ?? r.track_deezer_id))]
+      const idList = canonicalIds.join(',')
+      const { data: groupRows } = canonicalIds.length > 0
+        ? await supabase
+            .from('cached_tracks')
+            .select('track_deezer_id, album_deezer_id, canonical_track_id')
+            .or(`track_deezer_id.in.(${idList}),canonical_track_id.in.(${idList})`)
+        : { data: [] as { track_deezer_id: number; album_deezer_id: number; canonical_track_id: number | null }[] }
+
+      const allIds = [...new Set([...trackIds, ...(groupRows ?? []).map(r => r.track_deezer_id)])]
+
+      const [listens, trackRatings] = await Promise.all([
+        supabase.from('listened_tracks').select('track_deezer_id, listened_at, listened_at_user').eq('user_id', user.id).in('track_deezer_id', allIds),
+        supabase.from('track_ratings').select('track_deezer_id, rating').eq('user_id', user.id).in('track_deezer_id', allIds),
+      ])
+
+      if (listens.data?.length) {
+        setListenedIds(prev => { const next = new Set(prev); listens.data!.forEach(r => next.add(r.track_deezer_id)); return next })
+        setListenedDateMap(prev => {
+          const next = new Map(prev)
+          listens.data!.forEach(r => next.set(r.track_deezer_id, { userDate: r.listened_at_user ?? null, checkDate: r.listened_at }))
+          return next
+        })
+      }
+      if (trackRatings.data?.length) {
+        setRatingMap(prev => { const next = new Map(prev); trackRatings.data!.forEach(r => next.set(r.track_deezer_id, r.rating)); return next })
+      }
+
+      if (groupRows?.length) {
+        setTrackAlbumIdMap(prev => { const next = new Map(prev); groupRows.forEach(r => next.set(r.track_deezer_id, r.album_deezer_id)); return next })
+
+        const byCanonical = new Map<number, number[]>()
+        groupRows.forEach(r => {
+          const key = r.canonical_track_id ?? r.track_deezer_id
+          byCanonical.set(key, [...(byCanonical.get(key) ?? []), r.track_deezer_id])
+        })
+        setCanonicalGroupMap(prev => {
+          const next = new Map(prev)
+          byCanonical.forEach(members => { if (members.length > 1) members.forEach(id => next.set(id, members)) })
+          return next
+        })
+      }
+    })
   }, [])
 
   async function handleCheckAll(trackIds: number[]) {
     const supabase = createClient()
     const { data: { user } } = await supabase.auth.getUser()
     if (!user) return
-    const unlistened = trackIds.filter(id => !listenedIds.has(id))
+    const expanded = expandGroups(trackIds)
+    const unlistened = expanded.filter(id => !listenedIds.has(id))
     if (unlistened.length === 0) return
     const now = new Date().toISOString()
-    await supabase.from('listened_tracks').insert(
-      unlistened.map(id => ({ user_id: user.id, track_deezer_id: id, album_deezer_id: trackAlbumMap.get(id) ?? selectedAlbum?.id ?? null }))
+    await supabase.from('listened_tracks').upsert(
+      unlistened.map(id => ({ user_id: user.id, track_deezer_id: id, album_deezer_id: trackAlbumIdMap.get(id) ?? selectedAlbum?.id ?? null })),
+      { onConflict: 'user_id,track_deezer_id' }
     )
     setListenedIds(prev => new Set([...prev, ...unlistened]))
     setListenedDateMap(prev => {
@@ -185,18 +275,19 @@ export default function ArtistPage() {
     const supabase = createClient()
     const { data: { user } } = await supabase.auth.getUser()
     if (!user) return
+    const expanded = expandGroups(trackIds)
     await supabase.from('listened_tracks')
       .delete()
       .eq('user_id', user.id)
-      .in('track_deezer_id', trackIds)
+      .in('track_deezer_id', expanded)
     setListenedIds(prev => {
       const next = new Set(prev)
-      trackIds.forEach(id => next.delete(id))
+      expanded.forEach(id => next.delete(id))
       return next
     })
     setListenedDateMap(prev => {
       const next = new Map(prev)
-      trackIds.forEach(id => next.delete(id))
+      expanded.forEach(id => next.delete(id))
       return next
     })
   }
@@ -206,12 +297,14 @@ export default function ArtistPage() {
     const { data: { user } } = await supabase.auth.getUser()
     if (!user) return
 
+    const group = canonicalGroupMap.get(trackId) ?? [trackId]
+
     await supabase.from('listened_tracks')
       .update({ listened_at_user: date } as never)
       .eq('user_id', user.id)
-      .eq('track_deezer_id', trackId)
+      .in('track_deezer_id', group)
 
-    // fallback to album date
+    // fallback to album date (contexte de la sortie de trackId, propagé au groupe)
     if (date === null) {
       const albumId = [...albumTracksMap.entries()].find(([, ids]) => ids.includes(trackId))?.[0]
       const albumDate = albumId ? albumUserDateMap.get(albumId) : undefined
@@ -219,11 +312,13 @@ export default function ArtistPage() {
         await supabase.from('listened_tracks')
           .update({ listened_at: albumDate } as never)
           .eq('user_id', user.id)
-          .eq('track_deezer_id', trackId)
+          .in('track_deezer_id', group)
         setListenedDateMap(prev => {
           const next = new Map(prev)
-          const existing = next.get(trackId)
-          if (existing) next.set(trackId, { ...existing, userDate: null, checkDate: albumDate })
+          group.forEach(id => {
+            const existing = next.get(id)
+            if (existing) next.set(id, { ...existing, userDate: null, checkDate: albumDate })
+          })
           return next
         })
         return
@@ -232,8 +327,10 @@ export default function ArtistPage() {
 
     setListenedDateMap(prev => {
       const next = new Map(prev)
-      const existing = next.get(trackId)
-      if (existing) next.set(trackId, { ...existing, userDate: date })
+      group.forEach(id => {
+        const existing = next.get(id)
+        if (existing) next.set(id, { ...existing, userDate: date })
+      })
       return next
     })
   }
@@ -247,7 +344,7 @@ export default function ArtistPage() {
     if (!user) return
 
     const trackIds = (albumTracksMap.get(albumId) ?? []).filter(id => id !== mainTrackId)
-    const unprotected = trackIds.filter(id => listenedIds.has(id) && !listenedDateMap.get(id)?.userDate)
+    const unprotected = expandGroups(trackIds.filter(id => listenedIds.has(id) && !listenedDateMap.get(id)?.userDate))
     if (unprotected.length > 0) {
       await supabase.from('listened_tracks')
         .update({ listened_at: date } as never)
@@ -283,7 +380,7 @@ export default function ArtistPage() {
     // push date to tracks
     if (date) {
       const trackIds = albumTracksMap.get(albumId) ?? []
-      const unprotected = trackIds.filter(id => listenedIds.has(id) && !listenedDateMap.get(id)?.userDate)
+      const unprotected = expandGroups(trackIds.filter(id => listenedIds.has(id) && !listenedDateMap.get(id)?.userDate))
       if (unprotected.length > 0) {
         await supabase.from('listened_tracks')
           .update({ listened_at: date } as never)
@@ -309,22 +406,23 @@ export default function ArtistPage() {
 
   let terminées = 0
   let enCours = 0
-  let tracksEcoutes = 0
   albums.forEach(album => {
     const tracks = albumTracksMap.get(album.id) ?? []
-    tracksEcoutes += tracks.filter(tid => listenedIds.has(tid)).length
     if (tracks.length === 0) return
     if (fullyListenedAlbumIds.has(album.id)) terminées++
     else if (tracks.some(tid => listenedIds.has(tid))) enCours++
   })
+  const listenedCanonicalKeys = new Set<number>()
+  albumTracksMap.forEach(tracks => {
+    tracks.forEach(tid => {
+      if (listenedIds.has(tid)) listenedCanonicalKeys.add(canonicalGroupMap.get(tid)?.[0] ?? tid)
+    })
+  })
+  const tracksEcoutes = listenedCanonicalKeys.size
   const progressed = terminées + enCours
   const rawPct = albums.length > 0 ? Math.round((progressed / albums.length) * 100) : 0
   const stats = { terminées, enCours, tracksEcoutes, pct: progressed > 0 ? Math.max(1, rawPct) : 0 }
 
-  const trackAlbumMap = new Map<number, number>()
-  for (const [albumId, tracks] of albumTracksMap.entries()) {
-    for (const trackId of tracks) trackAlbumMap.set(trackId, albumId)
-  }
 
   const trackAvgMap = new Map<number, number>()
   fullyListenedAlbumIds.forEach(albumId => {

@@ -29,15 +29,10 @@ export async function GET(
 
   if (fresh.data?.length) {
     fresh.data = sortTracks(fresh.data)
-
-    // avoid placeholder tracklist
     let releaseDate: string | null = null
     try {
       releaseDate = (await getAlbum(albumId)).release_date
-    } catch {
-      // deezer fetch failed
-    }
-
+    } catch {}
     const today = new Date().toISOString().slice(0, 10)
     if (releaseDate && releaseDate <= today) {
       await supabaseAdmin
@@ -47,8 +42,19 @@ export async function GET(
             album_deezer_id: albumId,
             track_deezer_id: track.id,
             track_data: track,
+            isrc: track.isrc ?? null,
           }))
         )
+
+      const { data: albumRow } = await supabaseAdmin
+        .from('cached_albums')
+        .select('artist_deezer_id')
+        .eq('album_deezer_id', albumId)
+        .maybeSingle()
+
+      if (albumRow?.artist_deezer_id) {
+        await supabaseAdmin.rpc('link_canonical_tracks', { p_artist_id: albumRow.artist_deezer_id })
+      }
     }
   }
 

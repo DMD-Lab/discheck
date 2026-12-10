@@ -266,6 +266,20 @@
 
 ---
 
+## v1.12.3 ✅
+
+### Recherche & Discographie
+- Un titre présent sur plusieurs sorties d'un même artiste (single repris sur l'album, rééditions, remixes) est désormais reconnu comme un seul titre : cocher, noter ou dater l'une des occurrences synchronise automatiquement toutes les autres
+- Correction du compteur "tracks écoutés" sur la page artiste, qui pouvait compter un même titre deux fois s'il existait sur plusieurs sorties
+
+### Dashboard
+- Correction du comptage des titres dans les statistiques agrégées (Accueil, Mon récap, Collection, Top Artistes, Tracks favorites), qui pouvait compter un même titre plusieurs fois s'il existait sur plusieurs sorties
+
+### Lecture & Notation
+- Masquage de la date d'écoute dans la liste des titres sur les très petits écrans, pour éviter que la ligne ne déborde
+
+---
+
 ## v2.0 — Idées
 
 - Feed "Nouveautés" : nouvelles sorties des artistes suivis, triées par date

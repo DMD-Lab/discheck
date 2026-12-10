@@ -29,9 +29,11 @@ CREATE TABLE cached_albums (
 
 -- Cache titres (JSONB — données brutes Deezer)
 CREATE TABLE cached_tracks (
-  track_deezer_id bigint PRIMARY KEY,
-  album_deezer_id bigint NOT NULL,
-  track_data      jsonb NOT NULL
+  track_deezer_id     bigint PRIMARY KEY,
+  album_deezer_id     bigint NOT NULL,
+  track_data          jsonb NOT NULL,
+  isrc                text,
+  canonical_track_id  bigint REFERENCES cached_tracks(track_deezer_id)
 );
 
 -- Artistes suivis par un utilisateur
@@ -197,17 +199,112 @@ CREATE POLICY "Genres updatable" ON cached_genres FOR UPDATE USING (auth.role() 
 -- Index : jointures Top Albums / Top Artistes
 CREATE INDEX IF NOT EXISTS idx_cached_albums_artist ON cached_albums(artist_deezer_id);
 CREATE INDEX IF NOT EXISTS idx_cached_tracks_album ON cached_tracks(album_deezer_id);
+CREATE INDEX IF NOT EXISTS idx_cached_tracks_isrc ON cached_tracks(isrc) WHERE isrc IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_cached_tracks_canonical ON cached_tracks(canonical_track_id) WHERE canonical_track_id IS NOT NULL;
+
+-- Fonction : détecte les doublons de titres (même ISRC + même titre chez un artiste)
+-- et synchronise coché/date/note entre toutes les occurrences, référence = sortie la plus ancienne
+CREATE OR REPLACE FUNCTION link_canonical_tracks(p_artist_id bigint)
+RETURNS void
+LANGUAGE plpgsql AS $$
+DECLARE
+  v_isrc text;
+  v_norm_title text;
+  v_canonical bigint;
+BEGIN
+  FOR v_isrc, v_norm_title IN
+    SELECT DISTINCT ct.isrc, lower(trim(ct.track_data->>'title'))
+    FROM cached_tracks ct
+    JOIN cached_albums ca ON ca.album_deezer_id = ct.album_deezer_id
+    WHERE ca.artist_deezer_id = p_artist_id
+      AND ct.isrc IS NOT NULL AND ct.isrc <> ''
+  LOOP
+    IF (
+      SELECT count(*)
+      FROM cached_tracks ct
+      JOIN cached_albums ca ON ca.album_deezer_id = ct.album_deezer_id
+      WHERE ca.artist_deezer_id = p_artist_id
+        AND ct.isrc = v_isrc
+        AND lower(trim(ct.track_data->>'title')) = v_norm_title
+    ) < 2 THEN
+      CONTINUE;
+    END IF;
+
+    SELECT ct.track_deezer_id INTO v_canonical
+    FROM cached_tracks ct
+    JOIN cached_albums ca ON ca.album_deezer_id = ct.album_deezer_id
+    WHERE ca.artist_deezer_id = p_artist_id
+      AND ct.isrc = v_isrc
+      AND lower(trim(ct.track_data->>'title')) = v_norm_title
+    ORDER BY COALESCE(ca.original_release_date, (ca.album_data->>'release_date')::date) ASC, ct.track_deezer_id ASC
+    LIMIT 1;
+
+    UPDATE cached_tracks ct
+    SET canonical_track_id = CASE WHEN ct.track_deezer_id = v_canonical THEN NULL ELSE v_canonical END
+    FROM cached_albums ca
+    WHERE ca.album_deezer_id = ct.album_deezer_id
+      AND ca.artist_deezer_id = p_artist_id
+      AND ct.isrc = v_isrc
+      AND lower(trim(ct.track_data->>'title')) = v_norm_title;
+
+    WITH group_members AS (
+      SELECT ct.track_deezer_id, ct.album_deezer_id, ct.track_data
+      FROM cached_tracks ct
+      WHERE ct.track_deezer_id = v_canonical OR ct.canonical_track_id = v_canonical
+    ),
+    existing AS (
+      SELECT lt.* FROM listened_tracks lt
+      WHERE lt.track_deezer_id IN (SELECT track_deezer_id FROM group_members)
+    ),
+    winners AS (
+      SELECT DISTINCT ON (user_id) user_id, listened_at, listened_at_user
+      FROM existing
+      ORDER BY user_id, (track_deezer_id <> v_canonical), listened_at_user ASC NULLS LAST, listened_at ASC
+    )
+    INSERT INTO listened_tracks (user_id, track_deezer_id, listened_at, listened_at_user, album_deezer_id, artist_deezer_id, duration_seconds)
+    SELECT w.user_id, gm.track_deezer_id, w.listened_at, w.listened_at_user, gm.album_deezer_id, p_artist_id, (gm.track_data->>'duration')::integer
+    FROM winners w CROSS JOIN group_members gm
+    ON CONFLICT (user_id, track_deezer_id) DO UPDATE
+      SET listened_at = EXCLUDED.listened_at, listened_at_user = EXCLUDED.listened_at_user;
+
+    WITH group_members AS (
+      SELECT ct.track_deezer_id
+      FROM cached_tracks ct
+      WHERE ct.track_deezer_id = v_canonical OR ct.canonical_track_id = v_canonical
+    ),
+    existing AS (
+      SELECT tr.* FROM track_ratings tr
+      WHERE tr.track_deezer_id IN (SELECT track_deezer_id FROM group_members)
+    ),
+    winners AS (
+      SELECT DISTINCT ON (user_id) user_id, rating, rated_at
+      FROM existing
+      ORDER BY user_id, (track_deezer_id <> v_canonical), rated_at ASC
+    )
+    INSERT INTO track_ratings (user_id, track_deezer_id, rating, rated_at)
+    SELECT w.user_id, gm.track_deezer_id, w.rating, w.rated_at
+    FROM winners w CROSS JOIN group_members gm
+    ON CONFLICT (user_id, track_deezer_id) DO UPDATE
+      SET rating = EXCLUDED.rating, rated_at = EXCLUDED.rated_at;
+  END LOOP;
+END;
+$$;
 
 -- Fonction : stats bannière (durée via cached_tracks, duration_seconds jamais alimentée)
 CREATE OR REPLACE FUNCTION get_home_stats(p_user_id uuid)
 RETURNS TABLE(albums_listened integer, hours_listened numeric)
 LANGUAGE sql STABLE AS $$
+  WITH distinct_tracks AS (
+    SELECT COALESCE(ct.canonical_track_id, lt.track_deezer_id) AS canon,
+           MAX((ct.track_data->>'duration')::numeric) AS duration
+    FROM listened_tracks lt
+    LEFT JOIN cached_tracks ct ON ct.track_deezer_id = lt.track_deezer_id
+    WHERE lt.user_id = p_user_id
+    GROUP BY COALESCE(ct.canonical_track_id, lt.track_deezer_id)
+  )
   SELECT
-    COUNT(DISTINCT lt.album_deezer_id)::integer AS albums_listened,
-    ROUND(COALESCE(SUM((ct.track_data->>'duration')::numeric), 0) / 3600.0, 1) AS hours_listened
-  FROM listened_tracks lt
-  LEFT JOIN cached_tracks ct ON ct.track_deezer_id = lt.track_deezer_id
-  WHERE lt.user_id = p_user_id
+    (SELECT COUNT(DISTINCT lt.album_deezer_id)::integer FROM listened_tracks lt WHERE lt.user_id = p_user_id),
+    (SELECT ROUND(COALESCE(SUM(duration), 0) / 3600.0, 1) FROM distinct_tracks)
 $$;
 
 -- Fonction : classement albums préférés (dashboard p_limit=5, panel "voir plus" p_limit=NULL)
@@ -258,14 +355,14 @@ RETURNS TABLE(artist_deezer_id bigint, tracks_rated integer, avg_rating numeric)
 LANGUAGE sql STABLE AS $$
   SELECT
     ca.artist_deezer_id,
-    COUNT(*)::integer AS tracks_rated,
+    COUNT(DISTINCT COALESCE(ct.canonical_track_id, tr.track_deezer_id))::integer AS tracks_rated,
     ROUND(AVG(tr.rating), 1) AS avg_rating
   FROM track_ratings tr
   JOIN cached_tracks ct ON ct.track_deezer_id = tr.track_deezer_id
   JOIN cached_albums ca ON ca.album_deezer_id = ct.album_deezer_id
   WHERE tr.user_id = p_user_id
   GROUP BY ca.artist_deezer_id
-  HAVING COUNT(*) >= 5
+  HAVING COUNT(DISTINCT COALESCE(ct.canonical_track_id, tr.track_deezer_id)) >= 5
   ORDER BY avg_rating DESC, tracks_rated DESC
   LIMIT p_limit
 $$;
@@ -274,10 +371,12 @@ $$;
 CREATE OR REPLACE FUNCTION get_favorite_tracks(p_user_id uuid, p_limit integer DEFAULT NULL)
 RETURNS TABLE(track_deezer_id bigint, rated_at timestamptz)
 LANGUAGE sql STABLE AS $$
-  SELECT tr.track_deezer_id, tr.rated_at
+  SELECT COALESCE(ct.canonical_track_id, tr.track_deezer_id) AS track_deezer_id, MAX(tr.rated_at) AS rated_at
   FROM track_ratings tr
+  LEFT JOIN cached_tracks ct ON ct.track_deezer_id = tr.track_deezer_id
   WHERE tr.user_id = p_user_id AND tr.rating = 5
-  ORDER BY tr.rated_at DESC
+  GROUP BY COALESCE(ct.canonical_track_id, tr.track_deezer_id)
+  ORDER BY rated_at DESC
   LIMIT p_limit
 $$;
 
@@ -287,12 +386,17 @@ CREATE OR REPLACE FUNCTION get_month_summary(p_user_id uuid, p_start timestamptz
 RETURNS TABLE(tracks_listened integer, hours_listened numeric, artists_listened integer, albums_listened integer)
 LANGUAGE sql STABLE AS $$
   WITH period_tracks AS (
-    SELECT lt.track_deezer_id, lt.album_deezer_id, ct.track_data
+    SELECT lt.track_deezer_id, lt.album_deezer_id, ct.track_data, COALESCE(ct.canonical_track_id, lt.track_deezer_id) AS canon
     FROM listened_tracks lt
     LEFT JOIN cached_tracks ct ON ct.track_deezer_id = lt.track_deezer_id
     WHERE lt.user_id = p_user_id
       AND COALESCE(lt.listened_at_user, lt.listened_at) >= p_start
       AND COALESCE(lt.listened_at_user, lt.listened_at) < p_end
+  ),
+  distinct_period_tracks AS (
+    SELECT canon, MAX((track_data->>'duration')::numeric) AS duration
+    FROM period_tracks
+    GROUP BY canon
   ),
   user_listened AS (
     SELECT lt.album_deezer_id, lt.track_deezer_id, COALESCE(lt.listened_at_user, lt.listened_at) AS effective_at
@@ -321,8 +425,8 @@ LANGUAGE sql STABLE AS $$
       AND COALESCE(ar.listened_at_user, ap.derived_date) < p_end
   )
   SELECT
-    (SELECT COUNT(DISTINCT track_deezer_id) FROM period_tracks)::integer AS tracks_listened,
-    (SELECT ROUND(COALESCE(SUM((track_data->>'duration')::numeric), 0) / 3600.0, 1) FROM period_tracks) AS hours_listened,
+    (SELECT COUNT(*)::integer FROM distinct_period_tracks) AS tracks_listened,
+    (SELECT ROUND(COALESCE(SUM(duration), 0) / 3600.0, 1) FROM distinct_period_tracks) AS hours_listened,
     (SELECT COUNT(DISTINCT ca.artist_deezer_id)
       FROM period_tracks pt
       LEFT JOIN cached_albums ca ON ca.album_deezer_id = pt.album_deezer_id)::integer AS artists_listened,
@@ -337,9 +441,10 @@ LANGUAGE sql STABLE AS $$
     ca.artist_deezer_id,
     COALESCE(car.artist_data->>'name', ''),
     COALESCE(car.artist_data->>'picture_xl', ''),
-    COUNT(DISTINCT lt.track_deezer_id)::integer AS tracks_listened
+    COUNT(DISTINCT COALESCE(ct.canonical_track_id, lt.track_deezer_id))::integer AS tracks_listened
   FROM listened_tracks lt
   JOIN cached_albums ca ON ca.album_deezer_id = lt.album_deezer_id
+  LEFT JOIN cached_tracks ct ON ct.track_deezer_id = lt.track_deezer_id
   LEFT JOIN cached_artists car ON car.artist_deezer_id = ca.artist_deezer_id
   WHERE lt.user_id = p_user_id
     AND COALESCE(lt.listened_at_user, lt.listened_at) >= p_start
@@ -354,13 +459,16 @@ DROP FUNCTION IF EXISTS get_month_favorite_track(uuid, timestamptz, timestamptz,
 CREATE OR REPLACE FUNCTION get_month_favorite_track(p_user_id uuid, p_start timestamptz, p_end timestamptz, p_limit integer DEFAULT NULL)
 RETURNS TABLE(track_deezer_id bigint, listened_at timestamptz)
 LANGUAGE sql STABLE AS $$
-  SELECT tr.track_deezer_id, COALESCE(lt.listened_at_user, lt.listened_at) AS listened_at
+  SELECT COALESCE(ct.canonical_track_id, tr.track_deezer_id) AS track_deezer_id,
+         MAX(COALESCE(lt.listened_at_user, lt.listened_at)) AS listened_at
   FROM track_ratings tr
   JOIN listened_tracks lt ON lt.track_deezer_id = tr.track_deezer_id AND lt.user_id = tr.user_id
+  LEFT JOIN cached_tracks ct ON ct.track_deezer_id = tr.track_deezer_id
   WHERE tr.user_id = p_user_id AND tr.rating = 5
     AND COALESCE(lt.listened_at_user, lt.listened_at) >= p_start
     AND COALESCE(lt.listened_at_user, lt.listened_at) < p_end
-  ORDER BY COALESCE(lt.listened_at_user, lt.listened_at) DESC
+  GROUP BY COALESCE(ct.canonical_track_id, tr.track_deezer_id)
+  ORDER BY listened_at DESC
   LIMIT p_limit
 $$;
 
@@ -470,10 +578,11 @@ LANGUAGE sql STABLE AS $$
   WITH dated AS (
     SELECT
       ca.artist_deezer_id,
-      lt.track_deezer_id,
+      COALESCE(ct.canonical_track_id, lt.track_deezer_id) AS canon,
       COALESCE(lt.listened_at_user, lt.listened_at) AS effective_at
     FROM listened_tracks lt
     JOIN cached_albums ca ON ca.album_deezer_id = lt.album_deezer_id
+    LEFT JOIN cached_tracks ct ON ct.track_deezer_id = lt.track_deezer_id
     WHERE lt.user_id = p_user_id
   ),
   first_listen AS (
@@ -484,11 +593,11 @@ LANGUAGE sql STABLE AS $$
   SELECT
     fl.artist_deezer_id,
     date_trunc('month', fl.first_listened_at)::date AS discovery_month,
-    COUNT(DISTINCT d.track_deezer_id) FILTER (
+    COUNT(DISTINCT d.canon) FILTER (
       WHERE d.effective_at >= date_trunc('month', fl.first_listened_at)
         AND d.effective_at < date_trunc('month', fl.first_listened_at) + interval '1 month'
     )::integer AS tracks_in_month,
-    COUNT(DISTINCT d.track_deezer_id) FILTER (
+    COUNT(DISTINCT d.canon) FILTER (
       WHERE d.effective_at >= date_trunc('year', fl.first_listened_at)
         AND d.effective_at < date_trunc('year', fl.first_listened_at) + interval '1 year'
     )::integer AS tracks_in_year
@@ -502,15 +611,17 @@ CREATE OR REPLACE FUNCTION get_month_listened_tracks(p_user_id uuid, p_start tim
 RETURNS TABLE(track_deezer_id bigint, listened_at timestamptz, rating smallint)
 LANGUAGE sql STABLE AS $$
   SELECT
-    lt.track_deezer_id,
-    COALESCE(lt.listened_at_user, lt.listened_at) AS listened_at,
-    tr.rating
+    COALESCE(ct.canonical_track_id, lt.track_deezer_id) AS track_deezer_id,
+    MAX(COALESCE(lt.listened_at_user, lt.listened_at)) AS listened_at,
+    MAX(tr.rating) AS rating
   FROM listened_tracks lt
+  LEFT JOIN cached_tracks ct ON ct.track_deezer_id = lt.track_deezer_id
   LEFT JOIN track_ratings tr ON tr.track_deezer_id = lt.track_deezer_id AND tr.user_id = p_user_id
   WHERE lt.user_id = p_user_id
     AND COALESCE(lt.listened_at_user, lt.listened_at) >= p_start
     AND COALESCE(lt.listened_at_user, lt.listened_at) < p_end
-  ORDER BY COALESCE(lt.listened_at_user, lt.listened_at) DESC
+  GROUP BY COALESCE(ct.canonical_track_id, lt.track_deezer_id)
+  ORDER BY listened_at DESC
   LIMIT p_limit
 $$;
 
@@ -587,9 +698,10 @@ CREATE OR REPLACE FUNCTION get_genre_stats(p_user_id uuid)
 RETURNS TABLE(genre_id integer, name text, count integer, percentage integer)
 LANGUAGE sql STABLE AS $$
   WITH genre_counts AS (
-    SELECT ca.genre_id, COUNT(*)::integer AS count
+    SELECT ca.genre_id, COUNT(DISTINCT COALESCE(ct.canonical_track_id, lt.track_deezer_id))::integer AS count
     FROM listened_tracks lt
     JOIN cached_albums ca ON ca.album_deezer_id = lt.album_deezer_id
+    LEFT JOIN cached_tracks ct ON ct.track_deezer_id = lt.track_deezer_id
     WHERE lt.user_id = p_user_id
       AND ca.genre_id IS NOT NULL
       AND ca.genre_id NOT IN (0, -1)
@@ -614,9 +726,10 @@ CREATE OR REPLACE FUNCTION get_decade_stats(p_user_id uuid)
 RETURNS TABLE(decade integer, count integer, percentage integer)
 LANGUAGE sql STABLE AS $$
   WITH decade_counts AS (
-    SELECT ((ca.original_release_year / 10) * 10)::integer AS decade, COUNT(*)::integer AS count
+    SELECT ((ca.original_release_year / 10) * 10)::integer AS decade, COUNT(DISTINCT COALESCE(ct.canonical_track_id, lt.track_deezer_id))::integer AS count
     FROM listened_tracks lt
     JOIN cached_albums ca ON ca.album_deezer_id = lt.album_deezer_id
+    LEFT JOIN cached_tracks ct ON ct.track_deezer_id = lt.track_deezer_id
     WHERE lt.user_id = p_user_id
       AND ca.original_release_year IS NOT NULL
     GROUP BY 1
@@ -674,9 +787,11 @@ CREATE OR REPLACE FUNCTION get_concentration_stats(p_user_id uuid)
 RETURNS TABLE(name text, pct integer, total_tracks integer, total_artists integer, top3_pct integer)
 LANGUAGE sql STABLE AS $$
   WITH artist_counts AS (
-    SELECT ca.artist_deezer_id, MAX(COALESCE(ca.artist_name, '')) AS name, COUNT(*)::integer AS count
+    SELECT ca.artist_deezer_id, MAX(COALESCE(ca.artist_name, '')) AS name,
+           COUNT(DISTINCT COALESCE(ct.canonical_track_id, lt.track_deezer_id))::integer AS count
     FROM listened_tracks lt
     JOIN cached_albums ca ON ca.album_deezer_id = lt.album_deezer_id
+    LEFT JOIN cached_tracks ct ON ct.track_deezer_id = lt.track_deezer_id
     WHERE lt.user_id = p_user_id AND ca.artist_deezer_id IS NOT NULL
     GROUP BY ca.artist_deezer_id
   ),
@@ -716,6 +831,12 @@ LANGUAGE sql STABLE AS $$
     FROM album_ratings
     WHERE user_id = p_user_id AND rating BETWEEN 1 AND 5
   ),
+  distinct_track_ratings AS (
+    SELECT DISTINCT ON (COALESCE(ct.canonical_track_id, tr.track_deezer_id)) tr.rating
+    FROM track_ratings tr
+    LEFT JOIN cached_tracks ct ON ct.track_deezer_id = tr.track_deezer_id
+    WHERE tr.user_id = p_user_id AND tr.rating BETWEEN 1 AND 5
+  ),
   track_agg AS (
     SELECT
       COUNT(*) FILTER (WHERE rating = 1)::integer AS cnt_1,
@@ -725,8 +846,7 @@ LANGUAGE sql STABLE AS $$
       COUNT(*) FILTER (WHERE rating = 5)::integer AS cnt_5,
       COUNT(*)::integer AS total,
       COALESCE(SUM(rating), 0) AS rating_sum
-    FROM track_ratings
-    WHERE user_id = p_user_id AND rating BETWEEN 1 AND 5
+    FROM distinct_track_ratings
   )
   SELECT 'albums', cnt_1, cnt_2, cnt_3, cnt_4, cnt_5,
     CASE WHEN total > 0 THEN ROUND(rating_sum::numeric / total, 2) ELSE 0 END, total
@@ -854,8 +974,10 @@ LANGUAGE sql STABLE AS $$
     SELECT
       lt.track_deezer_id,
       lt.album_deezer_id,
+      COALESCE(ct.canonical_track_id, lt.track_deezer_id) AS canon,
       COALESCE(lt.listened_at_user, lt.listened_at) AS eff_date
     FROM listened_tracks lt
+    LEFT JOIN cached_tracks ct ON ct.track_deezer_id = lt.track_deezer_id
     WHERE lt.user_id = p_user_id
   ),
   album_totals AS (
@@ -874,25 +996,29 @@ LANGUAGE sql STABLE AS $$
     FROM album_totals at
     JOIN album_track_counts atc ON atc.album_deezer_id = at.album_deezer_id
     WHERE at.total_listened >= atc.track_count
+  ),
+  distinct_tracks AS (
+    SELECT canon, MAX(eff_date) AS eff_date, MAX((ct2.track_data->>'duration')::numeric) AS duration
+    FROM listened l
+    LEFT JOIN cached_tracks ct2 ON ct2.track_deezer_id = l.track_deezer_id
+    GROUP BY canon
   )
   SELECT
-    (SELECT COUNT(*)::integer FROM listened
+    (SELECT COUNT(*)::integer FROM distinct_tracks
       WHERE p_start IS NULL OR (eff_date >= p_start AND eff_date < p_end)) AS tracks_current,
     CASE WHEN p_prev_start IS NULL THEN NULL::integer ELSE
-      (SELECT COUNT(*)::integer FROM listened WHERE eff_date >= p_prev_start AND eff_date < p_prev_end)
+      (SELECT COUNT(*)::integer FROM distinct_tracks WHERE eff_date >= p_prev_start AND eff_date < p_prev_end)
     END AS tracks_prev,
     (SELECT COUNT(*)::integer FROM completed_albums
       WHERE p_start IS NULL OR (max_date >= p_start AND max_date < p_end)) AS albums_completed_current,
     CASE WHEN p_prev_start IS NULL THEN NULL::integer ELSE
       (SELECT COUNT(*)::integer FROM completed_albums WHERE max_date >= p_prev_start AND max_date < p_prev_end)
     END AS albums_completed_prev,
-    (SELECT COALESCE(SUM((ct.track_data->>'duration')::numeric), 0)
-       FROM listened l JOIN cached_tracks ct ON ct.track_deezer_id = l.track_deezer_id
-       WHERE p_start IS NULL OR (l.eff_date >= p_start AND l.eff_date < p_end)) AS seconds_current,
+    (SELECT COALESCE(SUM(duration), 0) FROM distinct_tracks
+       WHERE p_start IS NULL OR (eff_date >= p_start AND eff_date < p_end)) AS seconds_current,
     CASE WHEN p_prev_start IS NULL THEN NULL::numeric ELSE
-      (SELECT COALESCE(SUM((ct.track_data->>'duration')::numeric), 0)
-         FROM listened l JOIN cached_tracks ct ON ct.track_deezer_id = l.track_deezer_id
-         WHERE l.eff_date >= p_prev_start AND l.eff_date < p_prev_end)
+      (SELECT COALESCE(SUM(duration), 0) FROM distinct_tracks
+         WHERE eff_date >= p_prev_start AND eff_date < p_prev_end)
     END AS seconds_prev,
     (SELECT COUNT(DISTINCT ca.artist_deezer_id)::integer
        FROM listened l JOIN cached_albums ca ON ca.album_deezer_id = l.album_deezer_id
@@ -913,18 +1039,21 @@ CREATE OR REPLACE FUNCTION get_collection_genre_stats(
 RETURNS TABLE(genre_id integer, name text, count integer, prev_count integer, total_prev_count integer)
 LANGUAGE sql STABLE AS $$
   WITH listened AS (
-    SELECT lt.album_deezer_id, COALESCE(lt.listened_at_user, lt.listened_at) AS eff_date
-    FROM listened_tracks lt WHERE lt.user_id = p_user_id
+    SELECT lt.album_deezer_id, COALESCE(ct.canonical_track_id, lt.track_deezer_id) AS canon,
+           COALESCE(lt.listened_at_user, lt.listened_at) AS eff_date
+    FROM listened_tracks lt
+    LEFT JOIN cached_tracks ct ON ct.track_deezer_id = lt.track_deezer_id
+    WHERE lt.user_id = p_user_id
   ),
   current_counts AS (
-    SELECT ca.genre_id, COUNT(*)::integer AS count
+    SELECT ca.genre_id, COUNT(DISTINCT l.canon)::integer AS count
     FROM listened l JOIN cached_albums ca ON ca.album_deezer_id = l.album_deezer_id
     WHERE (p_start IS NULL OR (l.eff_date >= p_start AND l.eff_date < p_end))
       AND ca.genre_id IS NOT NULL AND ca.genre_id NOT IN (0, -1)
     GROUP BY ca.genre_id
   ),
   prev_counts AS (
-    SELECT ca.genre_id, COUNT(*)::integer AS count
+    SELECT ca.genre_id, COUNT(DISTINCT l.canon)::integer AS count
     FROM listened l JOIN cached_albums ca ON ca.album_deezer_id = l.album_deezer_id
     WHERE l.eff_date >= p_prev_start AND l.eff_date < p_prev_end
       AND ca.genre_id IS NOT NULL AND ca.genre_id NOT IN (0, -1)
@@ -946,19 +1075,22 @@ CREATE OR REPLACE FUNCTION get_collection_decade_stats(
 RETURNS TABLE(decade integer, count integer, prev_count integer)
 LANGUAGE sql STABLE AS $$
   WITH listened AS (
-    SELECT lt.album_deezer_id, COALESCE(lt.listened_at_user, lt.listened_at) AS eff_date
-    FROM listened_tracks lt WHERE lt.user_id = p_user_id
+    SELECT lt.album_deezer_id, COALESCE(ct.canonical_track_id, lt.track_deezer_id) AS canon,
+           COALESCE(lt.listened_at_user, lt.listened_at) AS eff_date
+    FROM listened_tracks lt
+    LEFT JOIN cached_tracks ct ON ct.track_deezer_id = lt.track_deezer_id
+    WHERE lt.user_id = p_user_id
   ),
   decades(decade) AS (VALUES (2020),(2010),(2000),(1990),(1980),(1970),(1960)),
   current_counts AS (
-    SELECT ((ca.original_release_year / 10) * 10)::integer AS decade, COUNT(*)::integer AS count
+    SELECT ((ca.original_release_year / 10) * 10)::integer AS decade, COUNT(DISTINCT l.canon)::integer AS count
     FROM listened l JOIN cached_albums ca ON ca.album_deezer_id = l.album_deezer_id
     WHERE (p_start IS NULL OR (l.eff_date >= p_start AND l.eff_date < p_end))
       AND ca.original_release_year IS NOT NULL
     GROUP BY 1
   ),
   prev_counts AS (
-    SELECT ((ca.original_release_year / 10) * 10)::integer AS decade, COUNT(*)::integer AS count
+    SELECT ((ca.original_release_year / 10) * 10)::integer AS decade, COUNT(DISTINCT l.canon)::integer AS count
     FROM listened l JOIN cached_albums ca ON ca.album_deezer_id = l.album_deezer_id
     WHERE l.eff_date >= p_prev_start AND l.eff_date < p_prev_end
       AND ca.original_release_year IS NOT NULL
@@ -976,19 +1108,33 @@ DROP FUNCTION IF EXISTS get_collection_recent_tracks(uuid, timestamptz, timestam
 CREATE OR REPLACE FUNCTION get_collection_recent_tracks(p_user_id uuid, p_start timestamptz, p_end timestamptz)
 RETURNS TABLE(track_deezer_id bigint, title text, artist_name text, artist_deezer_id bigint, cover_xl text, listened_at timestamptz)
 LANGUAGE sql STABLE AS $$
+  WITH ranked AS (
+    SELECT
+      COALESCE(ct.canonical_track_id, lt.track_deezer_id) AS canon,
+      lt.track_deezer_id,
+      lt.album_deezer_id,
+      COALESCE(lt.listened_at_user, lt.listened_at) AS listened_at,
+      ROW_NUMBER() OVER (
+        PARTITION BY COALESCE(ct.canonical_track_id, lt.track_deezer_id)
+        ORDER BY (ct.canonical_track_id IS NULL) DESC, COALESCE(lt.listened_at_user, lt.listened_at) DESC
+      ) AS rn
+    FROM listened_tracks lt
+    LEFT JOIN cached_tracks ct ON ct.track_deezer_id = lt.track_deezer_id
+    WHERE lt.user_id = p_user_id
+      AND (p_start IS NULL OR (COALESCE(lt.listened_at_user, lt.listened_at) >= p_start AND COALESCE(lt.listened_at_user, lt.listened_at) < p_end))
+  )
   SELECT
-    lt.track_deezer_id,
+    r.track_deezer_id,
     COALESCE(ct.track_data->>'title', ''),
     COALESCE(ca.artist_name, ''),
     ca.artist_deezer_id,
     COALESCE(ca.cover_xl, ''),
-    COALESCE(lt.listened_at_user, lt.listened_at) AS listened_at
-  FROM listened_tracks lt
-  JOIN cached_tracks ct ON ct.track_deezer_id = lt.track_deezer_id
-  LEFT JOIN cached_albums ca ON ca.album_deezer_id = lt.album_deezer_id
-  WHERE lt.user_id = p_user_id
-    AND (p_start IS NULL OR (COALESCE(lt.listened_at_user, lt.listened_at) >= p_start AND COALESCE(lt.listened_at_user, lt.listened_at) < p_end))
-  ORDER BY listened_at DESC
+    r.listened_at
+  FROM ranked r
+  JOIN cached_tracks ct ON ct.track_deezer_id = r.track_deezer_id
+  LEFT JOIN cached_albums ca ON ca.album_deezer_id = r.album_deezer_id
+  WHERE r.rn = 1
+  ORDER BY r.listened_at DESC
   LIMIT 100
 $$;
 

@@ -58,6 +58,7 @@ export interface DeezerTrackResult {
   disk_number: number
   track_position: number
   preview?: string
+  isrc?: string
   contributors: {
     id: number
     name: string
