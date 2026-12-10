@@ -280,6 +280,16 @@
 
 ---
 
+## v1.12.4 ✅
+
+### Mes artistes
+- Correction du total et du nombre de sorties écoutées d'un artiste, qui pouvaient diverger entre "Mes artistes" et sa propre page quand une sortie disparaissait du catalogue Deezer ou changeait d'identifiant
+
+### Dashboard
+- Correction similaire sur le pourcentage de "Profondeur d'exploration" par artiste
+
+---
+
 ## v2.0 — Idées
 
 - Feed "Nouveautés" : nouvelles sorties des artistes suivis, triées par date

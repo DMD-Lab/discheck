@@ -134,12 +134,18 @@ LANGUAGE sql STABLE AS $$
     JOIN cached_tracks ct ON ct.track_deezer_id = lt.track_deezer_id
     JOIN cached_albums ca ON ca.album_deezer_id = ct.album_deezer_id
     WHERE lt.user_id = p_user_id
+  ),
+  latest_cache AS (
+    SELECT artist_deezer_id, MAX(cached_at) AS max_cached_at
+    FROM cached_albums
+    GROUP BY artist_deezer_id
   )
   SELECT
     ca.artist_deezer_id,
     COUNT(DISTINCT ca.album_deezer_id)::integer AS total_albums,
     COUNT(DISTINCT la.album_deezer_id)::integer  AS listened_albums
   FROM cached_albums ca
+  JOIN latest_cache lc ON lc.artist_deezer_id = ca.artist_deezer_id AND ca.cached_at = lc.max_cached_at
   JOIN listened_artist_ids lai ON lai.artist_deezer_id = ca.artist_deezer_id
   LEFT JOIN listened_album_ids la ON la.album_deezer_id = ca.album_deezer_id
   GROUP BY ca.artist_deezer_id
@@ -910,10 +916,20 @@ $$;
 CREATE OR REPLACE FUNCTION get_depth_stats(p_user_id uuid)
 RETURNS TABLE(artist_deezer_id bigint, name text, picture_xl text, listened integer, total integer, pct integer)
 LANGUAGE sql STABLE AS $$
-  WITH listened_artist_albums AS (
+  WITH latest_cache AS (
+    SELECT artist_deezer_id, MAX(cached_at) AS max_cached_at
+    FROM cached_albums
+    GROUP BY artist_deezer_id
+  ),
+  current_albums AS (
+    SELECT ca.*
+    FROM cached_albums ca
+    JOIN latest_cache lc ON lc.artist_deezer_id = ca.artist_deezer_id AND ca.cached_at = lc.max_cached_at
+  ),
+  listened_artist_albums AS (
     SELECT DISTINCT lt.album_deezer_id, ca.artist_deezer_id
     FROM listened_tracks lt
-    JOIN cached_albums ca ON ca.album_deezer_id = lt.album_deezer_id
+    JOIN current_albums ca ON ca.album_deezer_id = lt.album_deezer_id
     WHERE lt.user_id = p_user_id
   ),
   listened_artists AS (
@@ -921,7 +937,7 @@ LANGUAGE sql STABLE AS $$
   ),
   artist_totals AS (
     SELECT ca.artist_deezer_id, COUNT(*)::integer AS total
-    FROM cached_albums ca
+    FROM current_albums ca
     JOIN listened_artists la ON la.artist_deezer_id = ca.artist_deezer_id
     GROUP BY ca.artist_deezer_id
   ),
@@ -932,7 +948,7 @@ LANGUAGE sql STABLE AS $$
   ),
   artist_names AS (
     SELECT ca.artist_deezer_id, MAX(ca.artist_name) AS artist_name
-    FROM cached_albums ca
+    FROM current_albums ca
     JOIN listened_artists la ON la.artist_deezer_id = ca.artist_deezer_id
     WHERE ca.artist_name IS NOT NULL
     GROUP BY ca.artist_deezer_id
